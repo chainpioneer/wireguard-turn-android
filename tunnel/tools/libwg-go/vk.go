@@ -8,7 +8,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,7 +16,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -33,9 +31,6 @@ type VKCredentials struct {
 var vkCredentialsList = []VKCredentials{
 	{ClientID: "6287487", ClientSecret: "QbYic1K3lEV5kTGiqlq2"}, // VK_WEB_APP_ID
 }
-
-// vkRequestMu serializes VK API requests to avoid flood control
-var vkRequestMu sync.Mutex
 
 // vkDelayRandom sleeps for a random duration between minMs and maxMs to avoid bot detection
 func vkDelayRandom(minMs, maxMs int) {
@@ -69,33 +64,33 @@ func fetchVkCreds(ctx context.Context, link string) (string, string, string, err
 // getTokenChain performs the VK/OK API token chain with given credentials
 func getTokenChain(ctx context.Context, link string, creds VKCredentials) (string, string, string, error) {
 
+	// Share connections during a single sign-in. Keep the hostname in the URL
+	// for TLS verification and use the VPN-protected dialer for DNS results.
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Control: protectControl}
+	client := &http.Client{
+		Timeout: 20 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				host, port, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
+				}
+				ip, err := hostCache.Resolve(ctx, host)
+				if err != nil {
+					return nil, fmt.Errorf("DNS resolution failed for %s: %w", host, err)
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
+			},
+		},
+	}
+	defer client.CloseIdleConnections()
+
 	doRequest := func(data string, requestURL string) (resp map[string]interface{}, err error) {
-		parsedURL, err := url.Parse(requestURL)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse URL: %w", err)
-		}
-
-		domain := parsedURL.Hostname()
-		resolvedIP, err := hostCache.Resolve(ctx, domain)
-		if err != nil {
-			return nil, fmt.Errorf("DNS resolution failed for %s: %w", domain, err)
-		}
-
-		port := parsedURL.Port()
-		if port == "" {
-			port = "443"
-		}
-		ipURL := "https://" + resolvedIP + ":" + port + parsedURL.Path
-		if parsedURL.RawQuery != "" {
-			ipURL += "?" + parsedURL.RawQuery
-		}
-
-		req, err := http.NewRequestWithContext(ctx, "POST", ipURL, bytes.NewBuffer([]byte(data)))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, requestURL, bytes.NewBufferString(data))
 		if err != nil {
 			return nil, err
 		}
 
-		req.Host = domain
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36")
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		req.Header.Set("Accept", "*/*")
@@ -111,20 +106,6 @@ func getTokenChain(ctx context.Context, link string, creds VKCredentials) (strin
 		req.Header.Set("DNT", "1")
 		req.Header.Set("Priority", "u=1, i")
 
-		client := &http.Client{
-			Timeout: 20 * time.Second,
-			Transport: &http.Transport{
-				DialContext: (&net.Dialer{
-					Timeout:   30 * time.Second,
-					KeepAlive: 30 * time.Second,
-					Control:   protectControl,
-				}).DialContext,
-				TLSClientConfig: &tls.Config{
-					ServerName: domain,
-				},
-			},
-		}
-
 		httpResp, err := client.Do(req)
 		if err != nil {
 			return nil, err
@@ -135,10 +116,13 @@ func getTokenChain(ctx context.Context, link string, creds VKCredentials) (strin
 			return nil, err
 		}
 		if err = json.Unmarshal(body, &resp); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%s: HTTP %d, invalid JSON", req.URL.Path, httpResp.StatusCode)
 		}
 		if errMsg, ok := resp["error"].(map[string]interface{}); ok {
-			return resp, fmt.Errorf("VK error: %v", errMsg)
+			return resp, vkAPIError(req.URL.Path, errMsg)
+		}
+		if httpResp.StatusCode/100 != 2 {
+			return nil, fmt.Errorf("%s: HTTP %d", req.URL.Path, httpResp.StatusCode)
 		}
 		return resp, nil
 	}
@@ -149,31 +133,27 @@ func getTokenChain(ctx context.Context, link string, creds VKCredentials) (strin
 		turnLog("[VK Auth] Token 1 request failed: %v", err)
 		return "", "", "", err
 	}
-	if errMsg, ok := resp["error"].(map[string]interface{}); ok {
-		turnLog("[VK Auth] Token 1 VK API error: %v", errMsg)
-		return "", "", "", fmt.Errorf("VK API error (token1): %v", errMsg)
-	}
 	dataRaw, ok := resp["data"]
 	if !ok {
 		return "", "", "", fmt.Errorf("invalid response structure for token1: 'data' not found")
 	}
 	dataMap, ok := dataRaw.(map[string]interface{})
 	if !ok || dataMap == nil {
-		return "", "", "", fmt.Errorf("invalid response structure for token1: %v", resp)
+		return "", "", "", fmt.Errorf("invalid response structure for token1")
 	}
 	token1Raw, ok := dataMap["access_token"]
 	if !ok {
-		return "", "", "", fmt.Errorf("token1 not found in response: %v", resp)
+		return "", "", "", fmt.Errorf("token1 not found in response")
 	}
 	token1, ok := token1Raw.(string)
 	if !ok {
-		return "", "", "", fmt.Errorf("token1 is not a string: %v", token1Raw)
+		return "", "", "", fmt.Errorf("token1 is not a string")
 	}
 	turnLog("[VK Auth] Token 1 (anonym_token) received")
 
 	vkDelayRandom(100, 200)
 
-	data = fmt.Sprintf("vk_join_link=https://vk.ru/call/join/%s&fields=photo_200&access_token=%s", url.QueryEscape(link), token1)
+	data = fmt.Sprintf("vk_join_link=https://vk.ru/call/join/%s&fields=photo_200&access_token=%s", url.QueryEscape(link), url.QueryEscape(token1))
 	resp, err = doRequest(data, "https://api.vk.ru/method/calls.getCallPreview?v=5.275&client_id="+creds.ClientID)
 	if err != nil {
 		turnLog("[VK Auth] getCallPreview request failed: %v", err)
@@ -183,9 +163,9 @@ func getTokenChain(ctx context.Context, link string, creds VKCredentials) (strin
 
 	vkDelayRandom(500, 1000)
 
-	data = fmt.Sprintf("vk_join_link=https://vk.ru/call/join/%s&name=123&access_token=%s", url.QueryEscape(link), token1)
+	form := vkJoinForm(link, token1)
 	urlAddr := fmt.Sprintf("https://api.vk.ru/method/calls.getAnonymousToken?v=5.275&client_id=%s", creds.ClientID)
-	resp, err = doRequest(data, urlAddr)
+	resp, err = doRequest(form.Encode(), urlAddr)
 	if errMsg, ok := resp["error"].(map[string]interface{}); ok {
 		captchaErr := ParseVkCaptchaError(errMsg)
 		if captchaErr != nil && captchaErr.IsCaptchaError() {
@@ -195,29 +175,18 @@ func getTokenChain(ctx context.Context, link string, creds VKCredentials) (strin
 				return "", "", "", fmt.Errorf("captcha solving failed: %w", solveErr)
 			}
 			turnLog("[VK Auth] Token 2: Retrying with captcha solution...")
-			data = fmt.Sprintf("vk_join_link=https://vk.ru/call/join/%s&name=123"+
-				"&captcha_key="+
-				"&captcha_sid=%s"+
-				"&is_sound_captcha=0"+
-				"&success_token=%s"+
-				"&captcha_ts=%s"+
-				"&captcha_attempt=%s"+
-				"&access_token=%s",
-				url.QueryEscape(link),
-				captchaErr.CaptchaSid,
-				successToken,
-				captchaErr.CaptchaTs,
-				captchaErr.CaptchaAttempt,
-				token1)
-			resp, err = doRequest(data, urlAddr)
+			form.Set("captcha_key", "")
+			form.Set("captcha_sid", captchaErr.CaptchaSid)
+			form.Set("is_sound_captcha", "0")
+			form.Set("success_token", successToken)
+			form.Set("captcha_ts", captchaErr.CaptchaTs)
+			form.Set("captcha_attempt", captchaErr.CaptchaAttempt)
+			resp, err = doRequest(form.Encode(), urlAddr)
 			if err != nil {
 				return "", "", "", err
 			}
-			if errMsg2, ok := resp["error"].(map[string]interface{}); ok {
-				return "", "", "", fmt.Errorf("VK API error (token2 retry): %v", errMsg2)
-			}
 		} else {
-			return "", "", "", fmt.Errorf("VK API error (token2): %v", errMsg)
+			return "", "", "", vkAPIError("calls.getAnonymousToken", errMsg)
 		}
 	} else if err != nil {
 		return "", "", "", err
@@ -228,15 +197,15 @@ func getTokenChain(ctx context.Context, link string, creds VKCredentials) (strin
 	}
 	responseMap, ok := responseRaw.(map[string]interface{})
 	if !ok || responseMap == nil {
-		return "", "", "", fmt.Errorf("invalid response structure for token2: %v", resp)
+		return "", "", "", fmt.Errorf("invalid response structure for token2")
 	}
 	token2Raw, ok := responseMap["token"]
 	if !ok {
-		return "", "", "", fmt.Errorf("token2 not found in response: %v", resp)
+		return "", "", "", fmt.Errorf("token2 not found in response")
 	}
 	token2, ok := token2Raw.(string)
 	if !ok {
-		return "", "", "", fmt.Errorf("token2 is not a string: %v", token2Raw)
+		return "", "", "", fmt.Errorf("token2 is not a string")
 	}
 	turnLog("[VK Auth] Token 2 (messages token) received")
 
@@ -253,17 +222,17 @@ func getTokenChain(ctx context.Context, link string, creds VKCredentials) (strin
 	}
 	token3Raw, ok := resp["session_key"]
 	if !ok {
-		return "", "", "", fmt.Errorf("token3 not found in response: %v", resp)
+		return "", "", "", fmt.Errorf("token3 not found in response")
 	}
 	token3, ok := token3Raw.(string)
 	if !ok {
-		return "", "", "", fmt.Errorf("token3 is not a string: %v", token3Raw)
+		return "", "", "", fmt.Errorf("token3 is not a string")
 	}
 	turnLog("[VK Auth] Token 3 (session_key) received")
 
 	vkDelayRandom(100, 200)
 
-	data = fmt.Sprintf("joinLink=%s&isVideo=false&protocolVersion=5&capabilities=2F7F&anonymToken=%s&method=vchat.joinConversationByLink&format=JSON&application_key=CGMMEJLGDIHBABABA&session_key=%s", url.QueryEscape(link), token2, token3)
+	data = fmt.Sprintf("joinLink=%s&isVideo=false&protocolVersion=5&capabilities=2F7F&anonymToken=%s&method=vchat.joinConversationByLink&format=JSON&application_key=CGMMEJLGDIHBABABA&session_key=%s", url.QueryEscape(link), url.QueryEscape(token2), url.QueryEscape(token3))
 	resp, err = doRequest(data, "https://calls.okcdn.ru/fb.do")
 	if err != nil {
 		return "", "", "", err
@@ -271,27 +240,26 @@ func getTokenChain(ctx context.Context, link string, creds VKCredentials) (strin
 	if errMsg, ok := resp["error"].(string); ok && errMsg != "" {
 		return "", "", "", fmt.Errorf("Token 4 API error: %s", errMsg)
 	}
-	turnLog("[VK Auth] TURN credentials received")
 
 	tsRaw, ok := resp["turn_server"]
 	if !ok {
-		return "", "", "", fmt.Errorf("turn_server not found in response: %v", resp)
+		return "", "", "", fmt.Errorf("turn_server not found in response")
 	}
 	ts, ok := tsRaw.(map[string]interface{})
 	if !ok || ts == nil {
-		return "", "", "", fmt.Errorf("invalid turn_server type: %v", tsRaw)
+		return "", "", "", fmt.Errorf("invalid turn_server type")
 	}
 	urlsRaw, ok := ts["urls"]
 	if !ok {
-		return "", "", "", fmt.Errorf("urls not found in turn_server: %v", ts)
+		return "", "", "", fmt.Errorf("urls not found in turn_server")
 	}
 	urls, ok := urlsRaw.([]interface{})
 	if !ok || len(urls) == 0 {
-		return "", "", "", fmt.Errorf("invalid urls in turn_server: %v", ts)
+		return "", "", "", fmt.Errorf("invalid urls in turn_server")
 	}
 	urlStr, ok := urls[0].(string)
 	if !ok {
-		return "", "", "", fmt.Errorf("invalid url type in turn_server: %v", ts)
+		return "", "", "", fmt.Errorf("invalid url type in turn_server")
 	}
 	address := strings.TrimPrefix(strings.TrimPrefix(strings.Split(urlStr, "?")[0], "turn:"), "turns:")
 
@@ -310,21 +278,22 @@ func getTokenChain(ctx context.Context, link string, creds VKCredentials) (strin
 
 	usernameRaw, ok := ts["username"]
 	if !ok {
-		return "", "", "", fmt.Errorf("username not found in turn_server: %v", ts)
+		return "", "", "", fmt.Errorf("username not found in turn_server")
 	}
 	username, ok := usernameRaw.(string)
 	if !ok || username == "" {
-		return "", "", "", fmt.Errorf("username not found in turn_server: %v", ts)
+		return "", "", "", fmt.Errorf("username not found in turn_server")
 	}
 	credentialRaw, ok := ts["credential"]
 	if !ok {
-		return "", "", "", fmt.Errorf("credential not found in turn_server: %v", ts)
+		return "", "", "", fmt.Errorf("credential not found in turn_server")
 	}
 	credential, ok := credentialRaw.(string)
 	if !ok || credential == "" {
-		return "", "", "", fmt.Errorf("credential not found in turn_server: %v", ts)
+		return "", "", "", fmt.Errorf("credential not found in turn_server")
 	}
 
+	turnLog("[VK Auth] TURN credentials received")
 	vkDelayRandom(5000, 5000)
 
 	return username, credential, address, nil
